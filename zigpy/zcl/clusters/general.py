@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+import time
 from typing import Any, Final, Self
 
 from zigpy.time import TimeSnapshot
@@ -2718,6 +2719,26 @@ class Ota(Cluster):
             },
         )
 
+    # The image of an OTA that timed out after its final block, as (manufacturer code,
+    # image type, file version, monotonic deadline), so a late `upgrade_end` is answered
+    _late_upgrade_end: tuple[int, int, int, float] | None = None
+
+    def expect_late_upgrade_end(
+        self,
+        manufacturer_code: int,
+        image_type: int,
+        file_version: int,
+        *,
+        window: float,
+    ) -> None:
+        """Answer a successful `upgrade_end` for this image for `window` seconds."""
+        self._late_upgrade_end = (
+            manufacturer_code,
+            image_type,
+            file_version,
+            time.monotonic() + window,
+        )
+
     def handle_cluster_request(
         self,
         hdr: foundation.ZCLHeader,
@@ -2745,6 +2766,13 @@ class Ota(Cluster):
         ):
             self.create_catching_task(
                 self._handle_image_block_req(hdr, args),
+            )
+        elif (
+            hdr.direction == foundation.Direction.Client_to_Server
+            and hdr.command_id == self.ServerCommandDefs.upgrade_end.id
+        ):
+            self.create_catching_task(
+                self._handle_upgrade_end(hdr, args),
             )
 
     async def _handle_query_next_image(self, hdr, cmd):
@@ -2774,6 +2802,36 @@ class Ota(Cluster):
     async def _handle_image_block_req(self, hdr, cmd):
         # Abort any running firmware update (i.e. the integration is reloaded midway)
         await self.image_block_response(foundation.Status.ABORT, tsn=hdr.tsn)
+
+    async def _handle_upgrade_end(self, hdr, cmd):
+        # A device that takes longer to verify its image than the OTA manager waits
+        # reports success after the update has timed out, then keeps asking until it is
+        # told when to apply the image. Only the image we just served is answered.
+        expected = self._late_upgrade_end
+
+        if (
+            expected is None
+            or cmd.status != foundation.Status.SUCCESS
+            or (cmd.manufacturer_code, cmd.image_type, cmd.file_version) != expected[:3]
+            or time.monotonic() > expected[3]
+        ):
+            return
+
+        self._late_upgrade_end = None
+        self.info(
+            "Device verified OTA image version 0x%08X after the update timed out,"
+            " telling it to apply it",
+            cmd.file_version,
+        )
+
+        await self.upgrade_end_response(
+            manufacturer_code=cmd.manufacturer_code,
+            image_type=cmd.image_type,
+            file_version=cmd.file_version,
+            current_time=0x00000000,
+            upgrade_time=0x00000000,
+            tsn=hdr.tsn,
+        )
 
 
 class ScheduleRecord(t.Struct):
