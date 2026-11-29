@@ -857,6 +857,164 @@ async def test_ota_manager_final_block_timeout(use_pages: bool) -> None:
     assert 0.5 <= elapsed < 1.5
 
 
+@pytest.mark.parametrize(
+    ("version_offset", "status", "delay", "answered"),
+    [
+        (0, foundation.Status.SUCCESS, 0, True),
+        # Not the image we served
+        (1, foundation.Status.SUCCESS, 0, False),
+        # The device rejected the image, there is nothing to apply
+        (0, foundation.Status.INVALID_IMAGE, 0, False),
+        # Past the window
+        (0, foundation.Status.SUCCESS, 0.6, False),
+    ],
+)
+@patch("zigpy.ota.manager.MAX_TIME_WITHOUT_PROGRESS", 0.1)
+@patch("zigpy.ota.manager.FINAL_BLOCK_TIMEOUT", 0.2)
+@patch("zigpy.ota.manager.LATE_UPGRADE_END_WINDOW", 0.5)
+async def test_ota_manager_late_upgrade_end(
+    version_offset: int, status: foundation.Status, delay: float, answered: bool
+) -> None:
+    """Test that an `upgrade_end` sent after the final block timed out is answered."""
+
+    app = make_app({})
+    dev = add_initialized_device(
+        app, nwk=0x1234, ieee=t.EUI64.convert("00:11:22:33:44:55:66:77")
+    )
+    cluster = dev.endpoints[1].add_output_cluster(Ota.cluster_id)
+
+    with mock_attribute_reads(
+        cluster, {"current_file_version": FW_IMAGE.firmware.header.file_version - 10}
+    ):
+        await dev.initialize()
+
+    header = FW_IMAGE.firmware.header
+    image_size = len(FW_IMAGE.firmware.serialize())
+    upgrade_end_responses = []
+
+    def request_block(offset: int) -> None:
+        dev.application.packet_received(
+            make_packet(
+                dev,
+                cluster,
+                "image_block",
+                field_control=Ota.ImageBlockCommand.FieldControl.RequestNodeAddr,
+                manufacturer_code=header.manufacturer_id,
+                image_type=header.image_type,
+                file_version=header.file_version,
+                file_offset=offset,
+                maximum_data_size=40,
+                request_node_addr=dev.ieee,
+            )
+        )
+
+    async def send_packet(packet: t.ZigbeePacket):
+        if packet.cluster_id != Ota.cluster_id:
+            return
+
+        hdr, cmd = cluster.deserialize(packet.data.serialize())
+
+        if isinstance(cmd, Ota.ImageNotifyCommand):
+            dev.application.packet_received(
+                make_packet(
+                    dev,
+                    cluster,
+                    "query_next_image",
+                    field_control=Ota.QueryNextImageCommand.FieldControl.HardwareVersion,
+                    manufacturer_code=header.manufacturer_id,
+                    image_type=header.image_type,
+                    current_file_version=header.file_version - 10,
+                    hardware_version=1,
+                )
+            )
+        elif isinstance(cmd, Ota.ClientCommandDefs.query_next_image_response.schema):
+            request_block(0)
+        elif isinstance(cmd, Ota.ClientCommandDefs.image_block_response.schema):
+            next_offset = cmd.file_offset + len(cmd.image_data)
+
+            # The device is still verifying the image when the final block times out
+            if next_offset < image_size:
+                request_block(next_offset)
+        elif isinstance(cmd, Ota.ClientCommandDefs.upgrade_end_response.schema):
+            upgrade_end_responses.append(cmd)
+
+    dev.application.send_packet = AsyncMock(side_effect=send_packet)
+
+    # `dev.ota_in_progress` is set by `Device.update_firmware`, not the manager
+    dev.ota_in_progress = True
+    result = await update_firmware(dev, FW_IMAGE)
+    dev.ota_in_progress = False
+
+    assert result == foundation.Status.TIMEOUT
+    assert upgrade_end_responses == []
+
+    await asyncio.sleep(delay)
+
+    def send_upgrade_end() -> None:
+        dev.application.packet_received(
+            make_packet(
+                dev,
+                cluster,
+                "upgrade_end",
+                status=status,
+                manufacturer_code=header.manufacturer_id,
+                image_type=header.image_type,
+                file_version=header.file_version + version_offset,
+            )
+        )
+
+    # The device repeats the request until it is answered, only one answer is sent
+    send_upgrade_end()
+    await asyncio.sleep(0.05)
+    send_upgrade_end()
+    await asyncio.sleep(0.05)
+
+    if not answered:
+        assert upgrade_end_responses == []
+        return
+
+    assert len(upgrade_end_responses) == 1
+    response = upgrade_end_responses[0]
+    assert response.manufacturer_code == header.manufacturer_id
+    assert response.image_type == header.image_type
+    assert response.file_version == header.file_version
+    assert response.current_time == 0
+    assert response.upgrade_time == 0
+
+
+async def test_ota_upgrade_end_without_ota_is_ignored() -> None:
+    """Test that an `upgrade_end` is not answered when no OTA timed out for it."""
+
+    app = make_app({})
+    dev = add_initialized_device(
+        app, nwk=0x1234, ieee=t.EUI64.convert("00:11:22:33:44:55:66:77")
+    )
+    cluster = dev.endpoints[1].add_output_cluster(Ota.cluster_id)
+    dev.application.send_packet = AsyncMock()
+
+    header = FW_IMAGE.firmware.header
+    dev.application.packet_received(
+        make_packet(
+            dev,
+            cluster,
+            "upgrade_end",
+            status=foundation.Status.SUCCESS,
+            manufacturer_code=header.manufacturer_id,
+            image_type=header.image_type,
+            file_version=header.file_version,
+        )
+    )
+    await asyncio.sleep(0.05)
+
+    for send_call in dev.application.send_packet.mock_calls:
+        packet = send_call.args[0]
+        if packet.cluster_id != Ota.cluster_id:
+            continue
+
+        _, cmd = cluster.deserialize(packet.data.serialize())
+        assert not isinstance(cmd, Ota.ClientCommandDefs.upgrade_end_response.schema)
+
+
 async def test_ota_manager_deferred_download():
     """Test that firmware is fetched at install time for trusted providers."""
 

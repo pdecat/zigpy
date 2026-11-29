@@ -38,6 +38,11 @@ FINAL_BLOCK_TIMEOUT = 60
 # a long delay (e.g. ~31s for the Schneider EKO07259, ~76s for the WDE002497).
 FIRST_BLOCK_TIMEOUT = 180
 
+# How long a successful `upgrade_end` is still answered after the final block timed out.
+# Some devices verify for longer than FINAL_BLOCK_TIMEOUT (a LiXee ZLinky_TIC took 76 s
+# for a 248 KB image), then keep asking until they are told when to apply the image.
+LATE_UPGRADE_END_WINDOW = 10 * 60
+
 
 def _image_block_size_for_manufacturer(
     manufacturer_code: int, requested_size: int
@@ -85,6 +90,7 @@ class OTAManager:
         self._device_responded = False
         self._block_requested = False
         self._first_block_timeout_armed = False
+        self._final_block_sent = False
 
         self.stack = contextlib.ExitStack()
 
@@ -136,6 +142,16 @@ class OTAManager:
 
     def _stall_callback(self) -> None:
         """Handle the stall timer expiring."""
+        if self._final_block_sent:
+            # The device may still be verifying the image, answer it if it finishes
+            header = self.image.firmware.header
+            self.ota_cluster.expect_late_upgrade_end(
+                header.manufacturer_id,
+                header.image_type,
+                header.file_version,
+                window=LATE_UPGRADE_END_WINDOW,
+            )
+
         self._finish(foundation.Status.TIMEOUT)
 
     def _finish(self, status: foundation.Status) -> None:
@@ -266,6 +282,7 @@ class OTAManager:
             if command.file_offset + len(block) < len(self._image_data):
                 self._stall_timer.reschedule(MAX_TIME_WITHOUT_PROGRESS)
             else:
+                self._final_block_sent = True
                 self._stall_timer.reschedule(FINAL_BLOCK_TIMEOUT)
 
             # Image block requests can sometimes succeed after the device aborts the
@@ -333,6 +350,7 @@ class OTAManager:
                 if offset < len(self._image_data):
                     self._stall_timer.reschedule(MAX_TIME_WITHOUT_PROGRESS)
                 else:
+                    self._final_block_sent = True
                     self._stall_timer.reschedule(FINAL_BLOCK_TIMEOUT)
 
                 if (
