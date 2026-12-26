@@ -590,6 +590,32 @@ async def test_device_join_rejoin(is_init_mock, group_scan_mock, init_mock, app,
     init_mock.assert_called_once()
 
 
+@pytest.mark.parametrize(
+    ("logical_type", "rx_on_when_idle", "scans"),
+    [
+        (zdo_t.LogicalType.Router, True, 1),
+        (zdo_t.LogicalType.EndDevice, True, 1),
+        (zdo_t.LogicalType.EndDevice, False, 0),
+    ],
+)
+@patch("zigpy.device.Device.schedule_group_membership_scan", new_callable=MagicMock)
+@patch("zigpy.device.Device.is_initialized", new=PropertyMock(return_value=True))
+async def test_device_rejoin_group_scan_sleepy(
+    group_scan_mock, app, logical_type, rx_on_when_idle, scans
+):
+    """Test that a rejoining sleepy device is not asked for its groups."""
+    dev = app.add_device(nwk=0x0001, ieee=make_ieee(1))
+    dev.node_desc = make_node_desc(logical_type=logical_type)
+
+    if rx_on_when_idle:
+        dev.node_desc.mac_capability_flags |= (
+            zdo_t.NodeDescriptor.MACCapabilityFlags.RxOnWhenIdle
+        )
+
+    app.handle_join(0x0001, dev.ieee, None)
+    assert len(group_scan_mock.mock_calls) == scans
+
+
 async def test_get_device(app):
     """Test get_device."""
 

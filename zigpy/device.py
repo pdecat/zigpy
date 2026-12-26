@@ -907,6 +907,15 @@ class ZigbeeDevice(BaseDevice):
         return self.node_desc is not None and self.all_endpoints_init
 
     @property
+    def is_sleepy(self) -> bool:
+        """Whether the device is known to turn its receiver off when idle."""
+        return (
+            self.node_desc is not None
+            and bool(self.node_desc.is_end_device)
+            and not self.node_desc.is_receiver_on_when_idle
+        )
+
+    @property
     def reply_retries(self) -> int | None:
         """Retries for unsolicited replies: none if the device may be asleep."""
         # A retry reaches a sleepy device after it has gone back to sleep. Routers and

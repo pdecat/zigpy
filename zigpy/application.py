@@ -994,8 +994,10 @@ class ControllerApplication(zigpy.util.ListenableMixin, CreateTaskMixin, abc.ABC
         elif not dev.is_initialized:
             # Re-initialize partially-initialized devices but don't emit "device_joined"
             dev.schedule_initialize()
-        elif handle_rejoin:
-            # Rescan groups for devices that are not newly joining and initialized
+        elif handle_rejoin and not dev.is_sleepy:
+            # Rescan groups for devices that are not newly joining and initialized. Not
+            # for sleepy ones: they can rejoin every few minutes and are rarely in a
+            # group.
             dev.schedule_group_membership_scan()
 
     def _is_blocked(self, ieee: t.EUI64) -> bool:
